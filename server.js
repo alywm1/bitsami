@@ -13,7 +13,7 @@ const FETCH_TIMEOUT_MS = 9000;
 const MAX_UNIVERSE_COINS = 200;
 const MAX_PRICE_USD = 1.0;
 const NOTIONAL_USD = 1000;
-const MAX_OPEN_TRADES = 1; // لا يفتح صفقة أخرى حتى تُغلق الصفقة الحالية
+const MAX_OPEN_TRADES = 1;
 const BATCH_SIZE = 25;
 
 const BINANCE_BASES = [
@@ -145,7 +145,7 @@ function createDefaultCoinState() {
         exitPrice: null,
         exitTimeLabel: null,
         profitProtected: false,
-        closedReason: null, // 'TP_30' | 'LOCKED_PROFIT' | 'SL' | null
+        closedReason: null,
         closedPnlUsd: null,
         closedPnlPct: null,
         highestPriceSinceEntry: null,
@@ -309,11 +309,12 @@ function simulateDayAcrossAllCoins(coinSnapshots) {
     const tradeSequence = [];
     const tradeEntriesMap = new Map();
 
+    // متابعة الصفقة النشطة فقط حتى تُغلق (بهدف +$30 أو بربح مؤمّن أو بوقف خسارة)
     const advancePositionOnCandle = (sym, c) => {
         const entryObj = perCoin.get(sym);
-        if (!entryObj) return;
+        if (!entryObj) return null;
         const { st } = entryObj;
-        if (!st.entered || st.closedReason) return;
+        if (!st.entered || st.closedReason) return null;
 
         st.highestPriceSinceEntry = Math.max(st.highestPriceSinceEntry || st.entryPrice, c.high);
 
@@ -344,7 +345,10 @@ function simulateDayAcrossAllCoins(coinSnapshots) {
                 logItem.pnlPct = st.closedPnlPct;
             }
             if (activeSymbol === sym) activeSymbol = null;
-        } else if (c.low <= activeStopPrice) {
+            return 'CLOSED';
+        }
+
+        if (c.low <= activeStopPrice) {
             st.closedReason = st.profitProtected ? 'LOCKED_PROFIT' : 'SL';
             st.closedPnlPct = Number(activeFloorPct.toFixed(2));
             st.closedPnlUsd = Number(((activeFloorPct / 100) * NOTIONAL_USD).toFixed(2));
@@ -359,7 +363,10 @@ function simulateDayAcrossAllCoins(coinSnapshots) {
                 logItem.pnlPct = st.closedPnlPct;
             }
             if (activeSymbol === sym) activeSymbol = null;
+            return 'CLOSED';
         }
+
+        return 'OPEN';
     };
 
     const allTimestamps = Array.from(
@@ -369,15 +376,23 @@ function simulateDayAcrossAllCoins(coinSnapshots) {
     ).sort((a, b) => a - b);
 
     for (const ts of allTimestamps) {
+        // إذا توجد صفقة نشطة: نراقبها أولاً؛ وإذا أغلقت في هذه الشمعة نترك البحث عن الصفقة التالية للشمعة التالية
         if (activeSymbol) {
             const activeObj = perCoin.get(activeSymbol);
             const c = activeObj?.candles.find(item => item.ts === ts);
             if (c) {
-                advancePositionOnCandle(activeSymbol, c);
+                const statusAfter = advancePositionOnCandle(activeSymbol, c);
+                if (statusAfter === 'CLOSED') {
+                    continue;
+                }
+            }
+            if (activeSymbol) {
+                continue;
             }
         }
 
-        if (!activeSymbol) {
+        // الخانة خالية تماماً: نبحث عن عملة حققت كسر أول ثم ارتدت فوق نسبة الدخول
+        if (!activeSymbol && MAX_OPEN_TRADES >= 1) {
             const candidates = [];
             for (const [sym, obj] of perCoin.entries()) {
                 const { snap, st, candles } = obj;
@@ -392,7 +407,7 @@ function simulateDayAcrossAllCoins(coinSnapshots) {
             }
 
             candidates.sort((a, b) => b.quoteVol - a.quoteVol);
-            if (candidates.length > 0 && MAX_OPEN_TRADES >= 1) {
+            if (candidates.length > 0) {
                 const chosen = candidates[0];
                 const { snap, st } = perCoin.get(chosen.sym);
                 tradeCounter += 1;
@@ -426,8 +441,6 @@ function simulateDayAcrossAllCoins(coinSnapshots) {
                     entryPrice: st.entryPrice,
                     entryTimeLabel: st.entryTimeLabel
                 });
-
-                advancePositionOnCandle(chosen.sym, chosen.c);
             }
         }
     }
@@ -654,49 +667,6 @@ app.get('/api/status', async (req, res) => {
     });
 });
 
-app.get('/api/coin/:symbol', async (req, res) => {
-    ensureToday();
-    const raw = String(req.params.symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '') || 'PEPE';
-    const sym = raw.endsWith('USDT') ? raw : `${raw}USDT`;
-
-    let existing = dayState.rows.find(r => r.sym === sym);
-    if (!existing) {
-        const snap = await fetchCoinSnapshot(sym, false);
-        if (snap) {
-            const baseSnaps = dayState.rows.map(r => ({
-                sym: r.sym,
-                dayOpenPrice: r.openPrice,
-                dayHighPrice: r.highPrice,
-                dayLowPrice: r.lowPrice,
-                currPrice: r.currPrice,
-                vols: r.vols,
-                hourlyCandles: []
-            }));
-            baseSnaps.push(snap);
-            simulateDayAcrossAllCoins(baseSnaps);
-            existing = dayState.rows.find(r => r.sym === sym);
-        }
-    }
-
-    if (!existing) {
-        return res.status(404).json({ ok: false, error: `تعذر العثور على بيانات ${sym}` });
-    }
-    return res.json({ ok: true, coin: existing });
-});
-
-app.post('/api/config', async (req, res) => {
-    const { minBreakPct, entryAboveOpenPct, takeProfitUsd, beTriggerPct, lockFloorPct, stopLossPct } = req.body || {};
-    if (minBreakPct !== undefined) botConfig.minBreakPct = Number(minBreakPct);
-    if (entryAboveOpenPct !== undefined) botConfig.entryAboveOpenPct = Number(entryAboveOpenPct);
-    if (takeProfitUsd !== undefined) botConfig.takeProfitUsd = Number(takeProfitUsd);
-    if (beTriggerPct !== undefined) botConfig.beTriggerPct = Number(beTriggerPct);
-    if (lockFloorPct !== undefined) botConfig.lockFloorPct = Number(lockFloorPct);
-    if (stopLossPct !== undefined) botConfig.stopLossPct = Number(stopLossPct);
-
-    await runServerScan();
-    res.json({ ok: true, config: getEffectiveConfig(), summary: dayState.summary, tradesLog: dayState.tradesLog });
-});
-
 app.post('/api/scan', async (req, res) => {
     await runServerScan();
     res.json({ ok: true, summary: dayState.summary, tradesLog: dayState.tradesLog, rows: dayState.rows });
@@ -720,16 +690,16 @@ app.get('/', (req, res) => {
     <link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;700;900&display=swap" rel="stylesheet">
     <style>body { font-family: 'Tajawal', sans-serif; background: #0b0e11; color: #eaecef; }</style>
 </head>
-<body class="min-h-screen p-3 sm:p-6">
-    <div class="max-w-5xl mx-auto bg-[#181a20] border border-[#2b313a] rounded-2xl p-4 sm:p-6 shadow-xl">
+<body class="min-h-screen p-2.5 sm:p-6">
+    <div class="max-w-5xl mx-auto bg-[#181a20] border border-[#2b313a] rounded-2xl p-3.5 sm:p-6 shadow-xl">
         <div class="flex items-start justify-between gap-2 mb-4">
             <div>
-                <h1 class="text-base sm:text-lg font-black text-white">🖥️ سيرفر البوت (200 عملة) • متابعة الدخول والخروج والربح</h1>
-                <p id="server-meta" class="text-[11px] text-gray-400 mt-0.5">صفقة واحدة نشطة فقط ($1,000) ولا يفتح صفقة أخرى حتى تُغلق الأولى</p>
+                <h1 class="text-sm sm:text-lg font-black text-white">🖥️ سيرفر البوت (200 عملة) • صفقة واحدة وتأمين ربح وهدف +$30</h1>
+                <p id="server-meta" class="text-[11px] text-gray-400 mt-0.5">يراقب الصفقة النشطة حتى تُغلق، ثم فقط يبدأ البحث عن الصفقة التالية</p>
             </div>
-            <div class="flex gap-2">
-                <button onclick="forceScan()" class="bg-yellow-500 hover:bg-yellow-400 text-gray-950 font-black px-3 py-1.5 rounded-xl text-xs cursor-pointer">تحديث الآن</button>
-                <button onclick="resetDay()" class="bg-[#0b0e11] hover:bg-[#232730] text-rose-400 border border-rose-500/30 font-bold px-3 py-1.5 rounded-xl text-xs cursor-pointer">تصفير اليوم</button>
+            <div class="flex gap-1.5 shrink-0">
+                <button onclick="forceScan()" class="bg-yellow-500 hover:bg-yellow-400 text-gray-950 font-black px-2.5 py-1.5 rounded-xl text-[11px] cursor-pointer">تحديث</button>
+                <button onclick="resetDay()" class="bg-[#0b0e11] hover:bg-[#232730] text-rose-400 border border-rose-500/30 font-bold px-2.5 py-1.5 rounded-xl text-[11px] cursor-pointer">تصفير</button>
             </div>
         </div>
 
@@ -756,20 +726,19 @@ app.get('/', (req, res) => {
             </div>
         </div>
 
-        <!-- سجل الصفقات: متى دخل وخرج وكم ربح -->
         <div class="mb-6">
-            <h2 class="text-sm font-black text-yellow-400 mb-2">📜 سجل الصفقات المنفذة اليوم (دخول • خروج • ربح/خسارة)</h2>
+            <h2 class="text-xs sm:text-sm font-black text-yellow-400 mb-2">📜 سجل الصفقات المنفذة (دخول • خروج • سبب • ربح/خسارة)</h2>
             <div class="bg-[#0b0e11] border border-[#2b313a] rounded-xl overflow-hidden">
-                <div class="overflow-x-auto max-h-[280px] overflow-y-auto">
-                    <table class="w-full text-[11px] text-right border-collapse">
+                <div class="overflow-x-auto max-h-[300px] overflow-y-auto">
+                    <table class="w-full text-[10px] sm:text-[11px] text-right border-collapse">
                         <thead class="bg-[#181a20] text-gray-300 sticky top-0 border-b border-[#2b313a]">
                             <tr>
-                                <th class="py-2 px-2">الصفقة</th>
-                                <th class="py-2 px-2">العملة</th>
-                                <th class="py-2 px-2">الدخول</th>
-                                <th class="py-2 px-2">الخروج</th>
-                                <th class="py-2 px-2">الحالة / السبب</th>
-                                <th class="py-2 px-2">الربح / الخسارة</th>
+                                <th class="py-2 px-1.5 sm:px-2">#</th>
+                                <th class="py-2 px-1.5 sm:px-2">العملة</th>
+                                <th class="py-2 px-1.5 sm:px-2">الدخول</th>
+                                <th class="py-2 px-1.5 sm:px-2">الخروج</th>
+                                <th class="py-2 px-1.5 sm:px-2">السبب</th>
+                                <th class="py-2 px-1.5 sm:px-2">النتيجة</th>
                             </tr>
                         </thead>
                         <tbody id="trades-log-body" class="divide-y divide-[#2b313a]/60 font-mono">
@@ -780,20 +749,19 @@ app.get('/', (req, res) => {
             </div>
         </div>
 
-        <!-- رادار العملات -->
         <div>
-            <h2 class="text-sm font-black text-white mb-2">📡 رادار 200 عملة (≤ $1)</h2>
+            <h2 class="text-xs sm:text-sm font-black text-white mb-2">📡 رادار 200 عملة (≤ $1)</h2>
             <div class="bg-[#0b0e11] border border-[#2b313a] rounded-xl overflow-hidden">
                 <div class="overflow-x-auto max-h-[460px] overflow-y-auto">
-                    <table class="w-full text-[11px] text-right border-collapse">
+                    <table class="w-full text-[10px] sm:text-[11px] text-right border-collapse">
                         <thead class="bg-[#181a20] text-gray-300 sticky top-0 border-b border-[#2b313a]">
                             <tr>
-                                <th class="py-2.5 px-2">العملة</th>
-                                <th class="py-2.5 px-2">الكسر الأول</th>
-                                <th class="py-2.5 px-2">الحركة</th>
-                                <th class="py-2.5 px-2">حالة البوت</th>
-                                <th class="py-2.5 px-2">المثبت / الهدف</th>
-                                <th class="py-2.5 px-2">النتيجة الآن</th>
+                                <th class="py-2 px-1.5 sm:px-2">العملة</th>
+                                <th class="py-2 px-1.5 sm:px-2">الكسر الأول</th>
+                                <th class="py-2 px-1.5 sm:px-2">الحركة</th>
+                                <th class="py-2 px-1.5 sm:px-2">حالة البوت</th>
+                                <th class="py-2 px-1.5 sm:px-2">المثبت</th>
+                                <th class="py-2 px-1.5 sm:px-2">الربح/الخسارة</th>
                             </tr>
                         </thead>
                         <tbody id="tbl-body" class="divide-y divide-[#2b313a]/60 font-mono"></tbody>
@@ -829,29 +797,29 @@ app.get('/', (req, res) => {
             }
 
             tbody.innerHTML = tradesLog.map(t => {
-                const entryInfo = '<div>' + fmtPrice(t.entryPrice) + '</div><div class="text-[10px] text-gray-400">' + (t.entryTimeLabel || '--') + '</div>';
+                const entryInfo = '<div>' + fmtPrice(t.entryPrice) + '</div><div class="text-[9px] text-gray-400">' + (t.entryTimeLabel || '--') + '</div>';
                 const exitInfo = t.status === 'CLOSED'
-                    ? '<div>' + fmtPrice(t.exitPrice) + '</div><div class="text-[10px] text-gray-400">' + (t.exitTimeLabel || '--') + '</div>'
-                    : '<span class="text-amber-400">لم تُغلق بعد</span>';
+                    ? '<div>' + fmtPrice(t.exitPrice) + '</div><div class="text-[9px] text-gray-400">' + (t.exitTimeLabel || '--') + '</div>'
+                    : '<span class="text-amber-400">نشطة</span>';
 
-                let reasonBadge = '<span class="bg-amber-500/15 text-amber-300 border border-amber-500/40 px-1.5 py-0.5 rounded font-bold">⚡ مفتوحة الآن</span>';
+                let reasonBadge = '<span class="bg-amber-500/15 text-amber-300 border border-amber-500/40 px-1.5 py-0.5 rounded font-bold">⚡ قيد المتابعة</span>';
                 if (t.closedReason === 'TP_30') {
-                    reasonBadge = '<span class="bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 px-1.5 py-0.5 rounded font-bold">🏆 أغلقت على الهدف</span>';
+                    reasonBadge = '<span class="bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 px-1.5 py-0.5 rounded font-bold">🏆 هدف +$30</span>';
                 } else if (t.closedReason === 'LOCKED_PROFIT') {
-                    reasonBadge = '<span class="bg-sky-500/15 text-sky-300 border border-sky-500/40 px-1.5 py-0.5 rounded font-bold">🛡️ أغلقت بربح مؤمّن</span>';
+                    reasonBadge = '<span class="bg-sky-500/15 text-sky-300 border border-sky-500/40 px-1.5 py-0.5 rounded font-bold">🛡️ ربح مؤمّن</span>';
                 } else if (t.closedReason === 'SL') {
-                    reasonBadge = '<span class="bg-rose-500/15 text-rose-300 border border-rose-500/40 px-1.5 py-0.5 rounded font-bold">🛑 أغلقت وقف خسارة</span>';
+                    reasonBadge = '<span class="bg-rose-500/15 text-rose-300 border border-rose-500/40 px-1.5 py-0.5 rounded font-bold">🛑 وقف خسارة</span>';
                 }
 
                 const pnlColor = Number(t.pnlUsd || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400';
 
                 return '<tr class="hover:bg-[#181a20]/60">' +
-                    '<td class="py-2 px-2 font-bold text-white">#' + t.tradeNumber + '</td>' +
-                    '<td class="py-2 px-2 font-bold text-yellow-300">' + t.label + '</td>' +
-                    '<td class="py-2 px-2 whitespace-nowrap">' + entryInfo + '</td>' +
-                    '<td class="py-2 px-2 whitespace-nowrap">' + exitInfo + '</td>' +
-                    '<td class="py-2 px-2 whitespace-nowrap">' + reasonBadge + '</td>' +
-                    '<td class="py-2 px-2 whitespace-nowrap font-bold ' + pnlColor + '">' + fmtUsd(t.pnlUsd || 0) + ' <span class="text-[10px] text-gray-400">(' + fmtPct(t.pnlPct || 0) + ')</span></td>' +
+                    '<td class="py-2 px-1.5 sm:px-2 font-bold text-white">#' + t.tradeNumber + '</td>' +
+                    '<td class="py-2 px-1.5 sm:px-2 font-bold text-yellow-300">' + t.label + '</td>' +
+                    '<td class="py-2 px-1.5 sm:px-2 whitespace-nowrap">' + entryInfo + '</td>' +
+                    '<td class="py-2 px-1.5 sm:px-2 whitespace-nowrap">' + exitInfo + '</td>' +
+                    '<td class="py-2 px-1.5 sm:px-2 whitespace-nowrap">' + reasonBadge + '</td>' +
+                    '<td class="py-2 px-1.5 sm:px-2 whitespace-nowrap font-bold ' + pnlColor + '">' + fmtUsd(t.pnlUsd || 0) + '</td>' +
                 '</tr>';
             }).join('');
         }
@@ -863,8 +831,8 @@ app.get('/', (req, res) => {
 
             const s = data.summary || {};
             document.getElementById('active-slot-banner').innerText = s.activeSymbol
-                ? '🔒 الخانة مشغولة حالياً بالعملة: ' + s.activeSymbol + ' (لن تُفتح صفقة ثانية حتى تُغلق)'
-                : '🟢 الخانة متاحة لفتح صفقة جديدة ($1,000) عند تحقق الشرط';
+                ? '🔒 يراقب الآن الصفقة النشطة على: ' + s.activeSymbol + ' (لن يبحث عن عملة أخرى حتى تُغلق هذه الصفقة)'
+                : '🟢 لا توجد صفقة نشطة — يبحث الآن عن أول عملة تحقق الشرط لفتح صفقة ($1,000)';
 
             document.getElementById('m-entered').innerText = String(s.enteredCount || 0);
             document.getElementById('m-tp').innerText = String(s.tpCount || 0);
@@ -878,31 +846,31 @@ app.get('/', (req, res) => {
             tbody.innerHTML = rows.map(row => {
                 const st = row.state || {};
                 const brk = st.firstBreakPct !== null
-                    ? '<div class="' + (st.qualifiedFirstBreak ? 'text-rose-400 font-bold' : 'text-amber-300') + '">' + fmtPct(st.firstBreakPct) + '</div><div class="text-[10px] text-gray-400">كسور: ' + st.breakCount + '</div>'
+                    ? '<div class="' + (st.qualifiedFirstBreak ? 'text-rose-400 font-bold' : 'text-amber-300') + '">' + fmtPct(st.firstBreakPct) + '</div><div class="text-[9px] text-gray-400">كسور: ' + st.breakCount + '</div>'
                     : '<span class="text-gray-500">لم يكسر</span>';
 
-                let badge = '<span class="text-gray-500">بانتظار الكسر الأول</span>';
+                let badge = '<span class="text-gray-500">بانتظار الكسر</span>';
                 if (st.closedReason === 'TP_30') {
-                    badge = '<span class="bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 px-1.5 py-0.5 rounded font-bold">🏆 صفقة #' + st.tradeNumber + ' أغلقت +$' + row.cfg.takeProfitUsd + '</span>';
+                    badge = '<span class="bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 px-1.5 py-0.5 rounded font-bold">🏆 #' + st.tradeNumber + ' +$' + row.cfg.takeProfitUsd + '</span>';
                 } else if (st.closedReason === 'LOCKED_PROFIT') {
-                    badge = '<span class="bg-sky-500/15 text-sky-300 border border-sky-500/40 px-1.5 py-0.5 rounded font-bold">🛡️ صفقة #' + st.tradeNumber + ' بربح مؤمّن</span>';
+                    badge = '<span class="bg-sky-500/15 text-sky-300 border border-sky-500/40 px-1.5 py-0.5 rounded font-bold">🛡️ #' + st.tradeNumber + ' مؤمّن</span>';
                 } else if (st.closedReason === 'SL') {
-                    badge = '<span class="bg-rose-500/15 text-rose-300 border border-rose-500/40 px-1.5 py-0.5 rounded font-bold">🛑 صفقة #' + st.tradeNumber + ' وقف خسارة</span>';
+                    badge = '<span class="bg-rose-500/15 text-rose-300 border border-rose-500/40 px-1.5 py-0.5 rounded font-bold">🛑 #' + st.tradeNumber + ' وقف</span>';
                 } else if (st.entered) {
-                    badge = '<span class="bg-amber-500/15 text-amber-300 border border-amber-500/40 px-1.5 py-0.5 rounded font-bold">⚡ صفقة #' + st.tradeNumber + ' نشطة @ ' + fmtPrice(st.entryPrice) + '</span>';
+                    badge = '<span class="bg-amber-500/15 text-amber-300 border border-amber-500/40 px-1.5 py-0.5 rounded font-bold">⚡ #' + st.tradeNumber + ' نشطة</span>';
                 } else if (st.disqualifiedByRebreak) {
-                    badge = '<span class="bg-gray-700/40 text-gray-400 px-1.5 py-0.5 rounded">⛔ كسر متكرر</span>';
+                    badge = '<span class="bg-gray-700/40 text-gray-400 px-1.5 py-0.5 rounded">⛔ مكرر</span>';
                 } else if (st.qualifiedFirstBreak) {
                     badge = '<span class="bg-sky-500/15 text-sky-300 border border-sky-500/40 px-1.5 py-0.5 rounded font-bold">🎯 مؤهلة</span>';
                 }
 
                 return '<tr class="hover:bg-[#181a20]/60">' +
-                    '<td class="py-2 px-2"><div class="font-bold text-white">' + row.label + '</div><div class="text-[10px] text-gray-400">' + fmtPrice(row.currPrice) + '</div></td>' +
-                    '<td class="py-2 px-2 whitespace-nowrap">' + brk + '</td>' +
-                    '<td class="py-2 px-2 whitespace-nowrap"><div class="text-emerald-400">أعلى: ' + fmtPct(row.highPctFromOpen) + '</div><div class="text-[10px] text-gray-400">الآن: ' + fmtPct(row.currPctFromOpen) + '</div></td>' +
-                    '<td class="py-2 px-2 whitespace-nowrap">' + badge + '</td>' +
-                    '<td class="py-2 px-2 whitespace-nowrap text-emerald-400 font-bold">' + fmtUsd(st.lockedMaxProfitUsd || 0) + '</td>' +
-                    '<td class="py-2 px-2 whitespace-nowrap font-bold ' + (row.nowUsd >= 0 ? 'text-emerald-400' : 'text-rose-400') + '">' + fmtUsd(row.nowUsd || 0) + '</td>' +
+                    '<td class="py-2 px-1.5 sm:px-2"><div class="font-bold text-white">' + row.label + '</div><div class="text-[9px] text-gray-400">' + fmtPrice(row.currPrice) + '</div></td>' +
+                    '<td class="py-2 px-1.5 sm:px-2 whitespace-nowrap">' + brk + '</td>' +
+                    '<td class="py-2 px-1.5 sm:px-2 whitespace-nowrap"><div class="text-emerald-400">أعلى: ' + fmtPct(row.highPctFromOpen) + '</div><div class="text-[9px] text-gray-400">الآن: ' + fmtPct(row.currPctFromOpen) + '</div></td>' +
+                    '<td class="py-2 px-1.5 sm:px-2 whitespace-nowrap">' + badge + '</td>' +
+                    '<td class="py-2 px-1.5 sm:px-2 whitespace-nowrap text-emerald-400 font-bold">' + fmtUsd(st.lockedMaxProfitUsd || 0) + '</td>' +
+                    '<td class="py-2 px-1.5 sm:px-2 whitespace-nowrap font-bold ' + (row.nowUsd >= 0 ? 'text-emerald-400' : 'text-rose-400') + '">' + fmtUsd(row.nowUsd || 0) + '</td>' +
                 '</tr>';
             }).join('');
         }
