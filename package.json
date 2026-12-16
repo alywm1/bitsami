@@ -1,11 +1,12 @@
-services:
-  - type: web
-    name: binance-single-slot-bot
-    runtime: node
-    plan: free
-    buildCommand: npm install
-    startCommand: npm start
-    healthCheckPath: /api/status
-    envVars:
-      - key: NODE_ENV
-        value: production
+{
+  "name": "binance-single-slot-bot-server",
+  "version": "1.0.0",
+  "description": "Server-side 200-coin radar & single-active-trade ($1,000) bot simulator with profit lock and +$30 TP",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}
